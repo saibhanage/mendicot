@@ -1,16 +1,39 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { io } from 'socket.io-client'
+import PlayingCard, { CardBack } from './components/PlayingCard'
+import {
+  cardKey, isLegalPlay, isRedSuit, rankValue, sameCard, sortHand, suitSymbol, trickWinnerId,
+} from './lib/cards'
 import './App.css'
 
 const SOCKET_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3001';
 const socket = io(SOCKET_URL);
 
+// Read connection state straight from the socket so an early 'connect' is never missed.
+const subscribeConnection = (onChange) => {
+  socket.on('connect', onChange)
+  socket.on('disconnect', onChange)
+  return () => { socket.off('connect', onChange); socket.off('disconnect', onChange) }
+}
+const getConnected = () => socket.connected
+
+const COLLECT_MS = 750
+const TRUMP_REVEAL_MS = 1900
+const TOAST_MS = 2800
+const HERO_TENS = ['Spades', 'Hearts', 'Clubs', 'Diamonds'].map(suit => ({ suit, value: '10' }))
+
+// A small, stable tilt per card so the trick looks tossed rather than placed.
+const tiltFor = (card) => ((rankValue(card.value) * 7 + card.suit.length * 5) % 15) - 7
+
+const initials = (name = '') =>
+  name.trim().split(/\s+/).slice(0, 2).map(w => w[0]?.toUpperCase() || '').join('') || '?'
+
 function App() {
-  const [isConnected, setIsConnected] = useState(socket.connected)
-  const [view, setView] = useState('landing') 
+  const isConnected = useSyncExternalStore(subscribeConnection, getConnected)
+  const [view, setView] = useState('landing')
   const [nickname, setNickname] = useState('')
   const [roomCode, setRoomCode] = useState('')
-  
+
   const [playersList, setPlayersList] = useState([])
   const [hand, setHand] = useState([])
   const [tableCards, setTableCards] = useState([])
@@ -18,282 +41,394 @@ function App() {
   const [scores, setScores] = useState({ A: 0, B: 0 })
   const [trumpSuit, setTrumpSuit] = useState(null)
   const [roundMessage, setRoundMessage] = useState('')
-  
-  // NEW: Track the Host
   const [hostId, setHostId] = useState('')
-  // NEW STATES FOR LAST TRICK
   const [lastTrick, setLastTrick] = useState([])
   const [showLastTrick, setShowLastTrick] = useState(false)
 
+  // Presentation-only state
+  const [dealId, setDealId] = useState(0)
+  const [collecting, setCollecting] = useState(null) // { cards, winnerId, id }
+  const [trumpReveal, setTrumpReveal] = useState(null) // { suit, id }
+  const [toasts, setToasts] = useState([])
+
+  // Refs let socket handlers compare against the previous value without re-subscribing.
+  const tableRef = useRef([])
+  const playersRef = useRef([])
+  const trumpRef = useRef(null)
+  const winnerRef = useRef(null)
+
+  const showToast = useCallback((text) => {
+    const id = Date.now() + Math.random()
+    setToasts(t => [...t.slice(-2), { id, text }])
+    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), TOAST_MS)
+  }, [])
+
   useEffect(() => {
-    socket.on('connect', () => setIsConnected(true))
-    socket.on('disconnect', () => setIsConnected(false))
-    socket.on('updatePlayers', setPlayersList)
-    socket.on('receiveCards', setHand)
-    socket.on('updateTable', setTableCards)
+    const timers = new Set()
+    const later = (fn, ms) => { const t = setTimeout(() => { timers.delete(t); fn() }, ms); timers.add(t) }
+
+    socket.on('updatePlayers', (players) => { playersRef.current = players; setPlayersList(players) })
+    socket.on('receiveCards', (cards) => { setHand(cards); setDealId(d => d + 1) })
     socket.on('turnUpdate', setCurrentTurnId)
     socket.on('scoreUpdate', setScores)
-    socket.on('trumpUpdate', setTrumpSuit)
-    socket.on('updateHost', setHostId) // Listen for the host!
-    socket.on('lastTrickUpdate', setLastTrick) // NEW LISTENER
-    socket.on('errorMsg', alert)
+    socket.on('updateHost', setHostId)
+    socket.on('lastTrickUpdate', setLastTrick)
+    socket.on('errorMsg', showToast)
+
+    socket.on('updateTable', (cards) => {
+      const prev = tableRef.current
+      const playerCount = playersRef.current.length
+      if (cards.length > 0 && cards.length === playerCount) {
+        winnerRef.current = trickWinnerId(cards, trumpRef.current)
+      }
+      // A full trick was just cleared: sweep it towards whoever won it.
+      if (cards.length === 0 && prev.length > 0 && prev.length === playerCount) {
+        const id = Date.now()
+        setCollecting({ cards: prev, winnerId: winnerRef.current, id })
+        later(() => setCollecting(c => (c?.id === id ? null : c)), COLLECT_MS)
+      }
+      tableRef.current = cards
+      setTableCards(cards)
+    })
+
+    socket.on('trumpUpdate', (suit) => {
+      if (suit && !trumpRef.current) {
+        const id = Date.now()
+        setTrumpReveal({ suit, id })
+        later(() => setTrumpReveal(r => (r?.id === id ? null : r)), TRUMP_REVEAL_MS)
+      }
+      trumpRef.current = suit
+      setTrumpSuit(suit)
+    })
 
     socket.on('roundOver', (msg) => {
       setRoundMessage(msg)
-      setTimeout(() => setRoundMessage(''), 5000)
+      later(() => setRoundMessage(''), 5000)
     })
 
-    // NEW: Listen for the audio triggers from the server
     socket.on('audioEffect', (effectName) => {
-      if (effectName === 'trump') {
-        new Audio('/trump.mp3').play().catch(e => console.log("Audio play failed:", e));
-      } else if (effectName === 'mendicot') {
-        new Audio('/trump.mp3').play().catch(e => console.log("Audio play failed:", e));
+      if (effectName === 'trump' || effectName === 'mendicot') {
+        new Audio('/trump.mp3').play().catch(e => console.log('Audio play failed:', e))
       }
     })
 
     return () => {
-      socket.off('connect'); socket.off('disconnect'); socket.off('updatePlayers');
-      socket.off('receiveCards'); socket.off('updateTable'); socket.off('turnUpdate'); 
-      socket.off('scoreUpdate'); socket.off('trumpUpdate'); socket.off('errorMsg'); 
-      socket.off('roundOver'); socket.off('updateHost');
-      socket.off('audioEffect');
-      socket.off('lastTrickUpdate');
+      timers.forEach(clearTimeout)
+      ;['updatePlayers', 'receiveCards', 'updateTable', 'turnUpdate',
+        'scoreUpdate', 'trumpUpdate', 'errorMsg', 'roundOver', 'updateHost', 'audioEffect',
+        'lastTrickUpdate'].forEach(evt => socket.off(evt))
     }
-  }, [])
+  }, [showToast])
 
-  const handleCreateGame = () => {
-    if (!nickname) return alert("Please enter a nickname!")
+  const handleCreateGame = (e) => {
+    e.preventDefault()
+    if (!nickname.trim()) return showToast('Enter a nickname to start a table.')
     const newCode = Math.random().toString(36).substring(2, 8).toUpperCase()
     setRoomCode(newCode)
-    socket.emit('joinRoom', { roomCode: newCode, nickname })
+    socket.emit('joinRoom', { roomCode: newCode, nickname: nickname.trim() })
     setView('table')
   }
 
-  const handleJoinGame = () => {
-    if (!nickname || !roomCode) return alert("Enter nickname and room code!")
-    socket.emit('joinRoom', { roomCode, nickname })
+  const handleJoinGame = (e) => {
+    e.preventDefault()
+    if (!nickname.trim() || !roomCode.trim()) return showToast('Enter your nickname and the room code.')
+    socket.emit('joinRoom', { roomCode: roomCode.trim(), nickname: nickname.trim() })
     setView('table')
   }
 
   const copyInviteLink = () => {
     navigator.clipboard.writeText(`Join my Mendicot game! Room Code: ${roomCode}`)
-    alert("Copied to clipboard!")
+      .then(() => showToast('Invite copied. Paste it to your friends.'))
+      .catch(() => showToast(`Room code: ${roomCode}`))
   }
 
   const joinTeam = (teamName) => socket.emit('joinTeam', { roomCode, team: teamName })
   const startGame = () => socket.emit('startGame', roomCode)
 
-  const playCard = (cardToPlay) => {
-    if (currentTurnId !== socket.id) return alert("Wait for your turn!")
-    
-    if (tableCards.length > 0) {
-      const leadSuit = tableCards[0].suit;
-      const hasLeadSuit = hand.some(c => c.suit === leadSuit);
-      if (hasLeadSuit && cardToPlay.suit !== leadSuit) {
-        return alert(`You must play a ${leadSuit} because you have one!`);
-      }
-    }
+  const isMyTurn = currentTurnId === socket.id
 
-    setHand(hand.filter(c => !(c.suit === cardToPlay.suit && c.value === cardToPlay.value)))
+  const playCard = (cardToPlay) => {
+    if (!isMyTurn) return showToast("It's not your turn yet.")
+    if (!isLegalPlay(cardToPlay, hand, tableCards)) {
+      return showToast(`You have ${tableCards[0].suit.toLowerCase()}, so you must follow suit.`)
+    }
+    setHand(hand.filter(c => !sameCard(c, cardToPlay)))
     socket.emit('playCard', { roomCode, card: cardToPlay })
   }
 
-  const getSuitColor = (suit) => (suit === 'Hearts' || suit === 'Diamonds' ? '#ef4444' : '#111827')
-  const getSuitSymbol = (suit) => {
-    switch(suit) { case 'Hearts': return '♥'; case 'Diamonds': return '♦'; case 'Clubs': return '♣'; case 'Spades': return '♠'; default: return ''; }
+  // --- Seating: interleave teams, then rotate so you always sit at the bottom ---
+  const teamA = playersList.filter(p => p.team === 'A')
+  const teamB = playersList.filter(p => p.team === 'B')
+  const seatedPlayers = []
+  for (let i = 0; i < Math.max(teamA.length, teamB.length); i++) {
+    if (teamA[i]) seatedPlayers.push(teamA[i])
+    if (teamB[i]) seatedPlayers.push(teamB[i])
+  }
+  seatedPlayers.push(...playersList.filter(p => !p.team))
+
+  const myIndex = Math.max(0, seatedPlayers.findIndex(p => p.id === socket.id))
+  const total = seatedPlayers.length || 1
+  const seatVector = {}
+  seatedPlayers.forEach((p, i) => {
+    const angle = Math.PI / 2 + (((i - myIndex + total) % total) / total) * 2 * Math.PI
+    seatVector[p.id] = { x: Math.cos(angle), y: Math.sin(angle) }
+  })
+  const vectorStyle = (id) => {
+    const v = seatVector[id] || { x: 0, y: 1 }
+    return { '--cx': v.x.toFixed(3), '--cy': v.y.toFixed(3) }
   }
 
-  const getSeatedPlayers = () => {
-    const teamA = playersList.filter(p => p.team === 'A');
-    const teamB = playersList.filter(p => p.team === 'B');
-    const unassigned = playersList.filter(p => !p.team);
-    
-    let interleaved = [];
-    const maxLen = Math.max(teamA.length, teamB.length);
-    for (let i = 0; i < maxLen; i++) {
-      if (teamA[i]) interleaved.push(teamA[i]);
-      if (teamB[i]) interleaved.push(teamB[i]);
-    }
-    return [...interleaved, ...unassigned];
-  }
+  const nameOf = (id) => playersList.find(p => p.id === id)?.name || 'Someone'
+  const currentTurnName = nameOf(currentTurnId)
+  const inGame = hand.length > 0 || tableCards.length > 0
+  const trickComplete = tableCards.length > 0 && tableCards.length === playersList.length
+  const winnerId = trickComplete ? trickWinnerId(tableCards, trumpSuit) : null
+  const sortedHand = sortHand(hand)
+  const tensA = scores?.A || 0
+  const tensB = scores?.B || 0
+  const roundTone = /Team A/.test(roundMessage) ? 'team-a' : /Team B/.test(roundMessage) ? 'team-b' : 'tie'
 
-  const seatedPlayers = getSeatedPlayers();
+  const renderTeamName = (players) => players.map(p => p.name).join(', ') || 'No players yet'
 
   return (
-    <div className="app-container">
-      <div className="status-bar">
-        <span>MENDICOT ONLINE</span>
-        <span>{isConnected ? '🟢 Server Online' : '🔴 Server Offline'}</span>
-      </div>
+    <div className={`app-container view-${view}`}>
+      <header className="status-bar">
+        <button className="wordmark wordmark--small" onClick={() => view !== 'table' && setView('landing')} disabled={view === 'table'}>
+          Mendicot
+        </button>
+        {view === 'table' && roomCode && <span className="status-room">Room <strong>{roomCode}</strong></span>}
+        <span className={`status-conn ${isConnected ? 'is-on' : 'is-off'}`}>
+          <span className="status-dot" aria-hidden="true" />
+          {isConnected ? 'Connected' : 'Offline'}
+        </span>
+      </header>
 
       {view === 'landing' && (
-        <div className="landing-container">
-          <div className="action-card">
-            <h2>no download <strong>free online mendicot</strong> with your friends!</h2>
-            <button className="btn-primary" onClick={() => setView('create')}>START A NEW GAME</button>
+        <main className="landing">
+          <div className="hero-fan" aria-hidden="true">
+            {HERO_TENS.map((card, i) => (
+              <PlayingCard key={card.suit} card={card} className="hero-card" style={{ '--i': i, '--rot': `${(i - 1.5) * 12}deg` }} />
+            ))}
           </div>
-          <div className="action-card">
-            <h2>play with the community in <strong>Clubs, Games and Freerolls</strong></h2>
-            <button className="btn-secondary" onClick={() => setView('join')}>FIND A GAME</button>
+          <h1 className="wordmark wordmark--hero">Mendicot</h1>
+          <p className="landing-tagline">Capture the tens with your partner. Play with friends in the browser, no download needed.</p>
+          <div className="landing-actions">
+            <button className="btn btn-brass" onClick={() => setView('create')}>Start a table</button>
+            <button className="btn btn-ghost" onClick={() => setView('join')}>Join with a code</button>
           </div>
-        </div>
+        </main>
       )}
 
-      {view === 'create' && (
-        <div className="landing-container">
-          <div className="action-card">
-            <h3>N E W &nbsp; G A M E</h3>
-            <input className="modern-input" placeholder="Your Nickname" value={nickname} onChange={(e) => setNickname(e.target.value)} />
-            <button className="btn-primary" onClick={handleCreateGame}>CREATE GAME</button>
-          </div>
-        </div>
-      )}
-
-      {view === 'join' && (
-        <div className="landing-container">
-          <div className="action-card">
-            <h3>J O I N &nbsp; G A M E</h3>
-            <input className="modern-input" placeholder="Your Nickname" value={nickname} onChange={(e) => setNickname(e.target.value)} />
-            <input className="modern-input" placeholder="Room Code" value={roomCode} onChange={(e) => setRoomCode(e.target.value.toUpperCase())} />
-            <button className="btn-secondary" onClick={handleJoinGame}>JOIN GAME</button>
-          </div>
-        </div>
+      {(view === 'create' || view === 'join') && (
+        <main className="landing">
+          <form className="entry-panel" onSubmit={view === 'create' ? handleCreateGame : handleJoinGame}>
+            <h2 className="entry-title">{view === 'create' ? 'Start a table' : 'Join a table'}</h2>
+            <p className="entry-hint">
+              {view === 'create'
+                ? "You'll get a room code to share. Mendicot needs 4, 6, 8, 10 or 12 players."
+                : 'Ask the host for their six-letter room code.'}
+            </p>
+            <label className="field">
+              <span className="field-label">Your nickname</span>
+              <input className="field-input" autoFocus maxLength={16} value={nickname} onChange={(e) => setNickname(e.target.value)} />
+            </label>
+            {view === 'join' && (
+              <label className="field">
+                <span className="field-label">Room code</span>
+                <input className="field-input field-input--code" maxLength={6} value={roomCode} onChange={(e) => setRoomCode(e.target.value.toUpperCase())} />
+              </label>
+            )}
+            <button type="submit" className="btn btn-brass">{view === 'create' ? 'Create table' : 'Join table'}</button>
+            <button type="button" className="btn-link" onClick={() => setView('landing')}>Back</button>
+          </form>
+        </main>
       )}
 
       {view === 'table' && (
-        <div className="table-container" style={{ flexDirection: 'column' }}>
-          
-          <div className="poker-table">
-            
-            {roundMessage && (
-              <div style={{ position: 'absolute', zIndex: 50, background: '#fbbf24', color: '#000', padding: '20px 40px', borderRadius: '15px', fontSize: '2rem', fontWeight: 'bold', boxShadow: '0 10px 30px rgba(0,0,0,0.5)', textAlign: 'center' }}>
-                {roundMessage}
-                <div style={{ fontSize: '1rem', marginTop: '10px', fontWeight: 'normal' }}>Dealing next hand...</div>
+        <main className="table-view">
+          {inGame && (
+            <div className="hud">
+              <div className="hud-team team-a">
+                <span className="hud-team-name">Team A</span>
+                <span className="hud-team-players">{renderTeamName(teamA)}</span>
+                <span key={`a-${tensA}`} className="hud-score">{tensA}<small> {tensA === 1 ? 'ten' : 'tens'}</small></span>
               </div>
-            )}
 
-            {hand.length > 0 && (
-              <div style={{ position: 'absolute', top: '20px', display: 'flex', gap: '20px', background: 'rgba(0,0,0,0.6)', padding: '10px 20px', borderRadius: '15px', zIndex: 10 }}>
-                <span style={{ color: '#ef4444', fontWeight: 'bold' }}>Team A (10s): {scores?.A || 0}</span>
-                <span style={{ color: '#3b82f6', fontWeight: 'bold' }}>Team B (10s): {scores?.B || 0}</span>
-              </div>
-            )}
-
-            {hand.length > 0 && trumpSuit && (
-              <div style={{ position: 'absolute', top: '70px', background: 'rgba(0,0,0,0.8)', padding: '5px 15px', borderRadius: '20px', border: `1px solid ${getSuitColor(trumpSuit)}`, zIndex: 10 }}>
-                Trump: <span style={{ color: getSuitColor(trumpSuit), fontSize: '1.2rem' }}>{getSuitSymbol(trumpSuit)}</span>
-              </div>
-            )}
-            {/* NEW: LAST TRICK BUTTON & MODAL */}
-            {hand.length > 0 && lastTrick.length > 0 && (
-              <>
-                <button 
-                  style={{ position: 'absolute', top: '120px', left: '20px', background: 'rgba(255,255,255,0.1)', border: '1px solid rgba(255,255,255,0.3)', color: 'white', padding: '5px 10px', borderRadius: '8px', cursor: 'pointer', zIndex: 10, backdropFilter: 'blur(5px)' }}
-                  onClick={() => setShowLastTrick(true)}
-                >
-                  👁️ Last Trick
-                </button>
-
-                {showLastTrick && (
-                  <div className="waiting-modal" style={{ position: 'absolute', zIndex: 60, display: 'flex', flexDirection: 'column', alignItems: 'center', width: '80%', maxWidth: '400px' }}>
-                    <h3 style={{ marginTop: 0 }}>Previous Trick</h3>
-                    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center', marginBottom: '20px' }}>
-                      {lastTrick.map((card, index) => (
-                        <div key={index} className="playing-card" style={{ color: getSuitColor(card.suit), transform: 'scale(0.9)', margin: 0 }}>
-                          <div className="card-top">{card.value}</div>
-                          <div className="card-middle">{getSuitSymbol(card.suit)}</div>
-                          <div className="card-bottom">{card.value}</div>
-                        </div>
-                      ))}
-                    </div>
-                    <button className="btn-secondary" style={{ padding: '8px 20px', fontSize: '1rem' }} onClick={() => setShowLastTrick(false)}>CLOSE</button>
-                  </div>
-                )}
-              </>
-            )}
-            
-            {hand.length === 0 && !roundMessage && (
-              <div className="waiting-modal">
-                {/* NEW: Show a small crown icon next to the room code if you are the host */}
-                <h3>Room: {roomCode} {hostId === socket.id && '👑'}</h3>
-                
-                <div style={{ display: 'flex', gap: '20px', justifyContent: 'center', margin: '20px 0' }}>
-                  <div style={{ padding: '15px', border: '2px solid #ef4444', borderRadius: '10px' }}>
-                    <h4 style={{ margin: '0 0 10px 0', color: '#ef4444' }}>Team A</h4>
-                    {playersList.filter(p => p.team === 'A').map(p => <div key={p.id}>{p.name} {p.id === hostId ? '👑' : ''}</div>)}
-                    <button onClick={() => joinTeam('A')} style={{ marginTop: '10px', background: '#ef4444', color: 'white', border: 'none', padding: '5px 10px', borderRadius: '5px', cursor: 'pointer' }}>Join A</button>
-                  </div>
-                  <div style={{ padding: '15px', border: '2px solid #3b82f6', borderRadius: '10px' }}>
-                    <h4 style={{ margin: '0 0 10px 0', color: '#3b82f6' }}>Team B</h4>
-                    {playersList.filter(p => p.team === 'B').map(p => <div key={p.id}>{p.name} {p.id === hostId ? '👑' : ''}</div>)}
-                    <button onClick={() => joinTeam('B')} style={{ marginTop: '10px', background: '#3b82f6', color: 'white', border: 'none', padding: '5px 10px', borderRadius: '5px', cursor: 'pointer' }}>Join B</button>
-                  </div>
+              <div className="hud-center">
+                <div className={`trump-medallion ${trumpSuit ? (isRedSuit(trumpSuit) ? 'is-red' : 'is-black') : 'is-empty'}`}
+                  title={trumpSuit ? `Trump: ${trumpSuit}` : 'Trump not chosen yet'}>
+                  <span className="trump-suit">{trumpSuit ? suitSymbol(trumpSuit) : '?'}</span>
+                  <span className="trump-label">{trumpSuit ? `${trumpSuit} are trump` : 'No trump yet'}</span>
                 </div>
-                
-                <button className="btn-secondary" onClick={copyInviteLink} style={{ padding: '8px 16px', fontSize: '0.9rem', marginBottom: '15px' }}>COPY LINK</button>
-                <br/>
-                
-                {/* NEW: ONLY SHOW THE START BUTTON IF YOU ARE THE HOST */}
-                {hostId === socket.id ? (
-                  <button className="btn-primary" onClick={startGame}>START GAME & DEAL</button>
-                ) : (
-                  <p style={{ color: '#aaa', fontStyle: 'italic' }}>Waiting for the host to start the game...</p>
-                )}
+              <div className="tens-tracker" aria-label={`Tens captured: Team A ${tensA}, Team B ${tensB}`}>
+                {[0, 1, 2, 3].map(i => {
+                  const owner = i < tensA ? 'team-a' : i >= 4 - tensB ? 'team-b' : ''
+                  return <span key={i} className={`ten-slot ${owner}`}>10</span>
+                })}
               </div>
-            )}
-
-            {tableCards.length > 0 && (
-              <div className="center-trick-area" style={{ display: 'flex', gap: '10px', zIndex: 10 }}>
-                {tableCards.map((card, index) => (
-                  <div key={index} className="playing-card" style={{ color: getSuitColor(card.suit), transform: 'scale(0.8)' }}>
-                    <div className="card-top">{card.value}</div>
-                    <div className="card-middle">{getSuitSymbol(card.suit)}</div>
-                    <div className="card-bottom">{card.value}</div>
-                  </div>
-                ))}
               </div>
-            )}
 
-            {seatedPlayers.map((player, index) => {
-              const totalPlayers = seatedPlayers.length;
-              const angle = (index / totalPlayers) * 2 * Math.PI - (Math.PI / 2);
-              const leftPos = 50 + 50 * Math.cos(angle);
-              const topPos = 50 + 50 * Math.sin(angle);
-              let avatarBorder = player.team === 'A' ? '#ef4444' : player.team === 'B' ? '#3b82f6' : '#555'; 
-              if (player.id === currentTurnId) avatarBorder = '#fbbf24'; 
-
-              return (
-                <div key={player.id} className="table-seat" style={{ left: `${leftPos}%`, top: `${topPos}%` }}>
-                  <div 
-                    className="seat-avatar"
-                    style={{ 
-                      borderColor: avatarBorder,
-                      animation: player.id === currentTurnId ? 'pulseGlow 1.5s infinite' : 'none',
-                      transition: 'all 0.3s ease'
-                    }}
-                  ></div>
-                  {/* NEW: Add a little crown to the host's name on the table */}
-                  <div className="seat-name">{player.id === hostId ? '👑 ' : ''}{player.name}</div>
-                </div>
-              );
-            })}
-          </div>
-
-          {hand.length > 0 && (
-            <div className="hand-container" style={{ marginTop: '40px', display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '10px' }}>
-              {hand.map((card, index) => (
-                <div key={index} className="playing-card" style={{ color: getSuitColor(card.suit), opacity: currentTurnId === socket.id ? 1 : 0.6, cursor: currentTurnId === socket.id ? 'pointer' : 'not-allowed' }} onClick={() => playCard(card)}>
-                  <div className="card-top">{card.value}</div>
-                  <div className="card-middle">{getSuitSymbol(card.suit)}</div>
-                  <div className="card-bottom">{card.value}</div>
-                </div>
-              ))}
+              <div className="hud-team team-b">
+                <span className="hud-team-name">Team B</span>
+                <span className="hud-team-players">{renderTeamName(teamB)}</span>
+                <span key={`b-${tensB}`} className="hud-score">{tensB}<small> {tensB === 1 ? 'ten' : 'tens'}</small></span>
+              </div>
             </div>
           )}
 
-        </div>
+          <div className="table-stage">
+            <div className={`poker-table ${trickComplete ? 'trick-done' : ''} ${!inGame ? 'is-lobby' : ''}`} style={{ '--players': total }}>
+              <div className="felt-emblem" aria-hidden="true">Mendicot</div>
+
+              {/* Cards on the table fly in from the seat of whoever played them */}
+              <div className="trick-area">
+                {tableCards.map((card) => (
+                  <PlayingCard
+                    key={`${card.playerId}-${cardKey(card)}`}
+                    card={card}
+                    className={`trick-card ${card.playerId === winnerId ? 'is-winning' : ''}`}
+                    style={{ ...vectorStyle(card.playerId), '--rot': `${tiltFor(card)}deg` }}
+                  />
+                ))}
+                {collecting && (() => {
+                  const w = seatVector[collecting.winnerId] || { x: 0, y: 1 }
+                  return collecting.cards.map(card => (
+                    <PlayingCard
+                      key={`c-${collecting.id}-${cardKey(card)}`}
+                      card={card}
+                      className="trick-card is-collecting"
+                      style={{ ...vectorStyle(card.playerId), '--rot': `${tiltFor(card)}deg`, '--wx': w.x, '--wy': w.y }}
+                    />
+                  ))
+                })()}
+              </div>
+
+              {trumpReveal && (
+                <div key={trumpReveal.id} className={`trump-reveal ${isRedSuit(trumpReveal.suit) ? 'is-red' : 'is-black'}`} role="status">
+                  <span className="trump-reveal-suit">{suitSymbol(trumpReveal.suit)}</span>
+                  <span className="trump-reveal-text">{trumpReveal.suit} are trump</span>
+                </div>
+              )}
+
+              {seatedPlayers.map((player) => {
+                const v = seatVector[player.id]
+                const isTurn = player.id === currentTurnId && inGame
+                const isMe = player.id === socket.id
+                const teamClass = player.team === 'A' ? 'team-a' : player.team === 'B' ? 'team-b' : 'team-none'
+                return (
+                  <div key={player.id}
+                    className={`table-seat ${teamClass} ${isTurn ? 'is-turn' : ''} ${isMe ? 'is-me' : ''} ${collecting?.winnerId === player.id ? 'is-collecting-winner' : ''}`}
+                    style={{ left: `${50 + 50 * v.x}%`, top: `${50 + 50 * v.y}%` }}>
+                    {inGame && !isMe && (
+                      <div className="seat-cards" aria-hidden="true">
+                        <CardBack /><CardBack /><CardBack />
+                      </div>
+                    )}
+                    <div className="seat-avatar">{initials(player.name)}</div>
+                    <div className="seat-name">
+                      {player.id === hostId && <span className="host-mark" title="Host">♛</span>}
+                      {isMe ? 'You' : player.name}
+                    </div>
+                  </div>
+                )
+              })}
+
+              {roundMessage && (
+                <div className={`round-banner ${roundTone}`} role="status">
+                  <span className="round-banner-title">{roundMessage}</span>
+                  <span className="round-banner-sub">Dealing the next hand…</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {!inGame && !roundMessage && (
+            <div className="lobby">
+              <p className="lobby-label">Room code</p>
+              <div className="lobby-code-row">
+                <span className="lobby-code">{roomCode}</span>
+                <button className="btn btn-ghost btn-small" onClick={copyInviteLink}>Copy invite</button>
+              </div>
+
+              <div className="lobby-teams">
+                {[['A', teamA], ['B', teamB]].map(([team, members]) => {
+                  const mine = members.some(p => p.id === socket.id)
+                  return (
+                    <section key={team} className={`lobby-team team-${team.toLowerCase()} ${mine ? 'is-mine' : ''}`}>
+                      <h3>Team {team}</h3>
+                      <ul>
+                        {members.map(p => (
+                          <li key={p.id}>
+                            <span className="chip-avatar">{initials(p.name)}</span>
+                            {p.name}{p.id === socket.id && ' (you)'}
+                            {p.id === hostId && <span className="host-mark" title="Host">♛</span>}
+                          </li>
+                        ))}
+                        {members.length === 0 && <li className="lobby-empty">Empty seat</li>}
+                      </ul>
+                      <button className="btn btn-team btn-small" onClick={() => joinTeam(team)} disabled={mine}>
+                        {mine ? 'Your team' : `Join team ${team}`}
+                      </button>
+                    </section>
+                  )
+                })}
+              </div>
+
+              {hostId === socket.id ? (
+                <button className="btn btn-brass" onClick={startGame}>Deal the cards</button>
+              ) : (
+                <p className="lobby-wait">Waiting for the host to deal…</p>
+              )}
+            </div>
+          )}
+
+          {hand.length > 0 && (
+            <div className="hand-area">
+              <div className="hand-bar">
+                <p className={`turn-pill ${isMyTurn ? 'is-mine' : ''}`} aria-live="polite">
+                  {isMyTurn ? (tableCards.length === 0 ? 'Your lead. Play any card.' : 'Your turn') : `${currentTurnName} is playing…`}
+                </p>
+                {lastTrick.length > 0 && (
+                  <button className="btn btn-ghost btn-small" onClick={() => setShowLastTrick(true)}>Last trick</button>
+                )}
+              </div>
+              <div className={`hand-fan ${isMyTurn ? 'is-my-turn' : ''}`} style={{ '--count': sortedHand.length }}>
+                {sortedHand.map((card, i) => {
+                  const legal = isLegalPlay(card, hand, tableCards)
+                  const offset = (i - (sortedHand.length - 1) / 2).toFixed(1)
+                  return (
+                    <div key={`${dealId}-${cardKey(card)}`} className={`hand-slot ${isMyTurn && legal ? 'is-playable' : ''} ${isMyTurn && !legal ? 'is-blocked' : ''}`}
+                      style={{ '--offset': offset, '--deal-delay': `${i * 45}ms` }}>
+                      <PlayingCard as="button" type="button" card={card} className="hand-card" onClick={() => playCard(card)} />
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {showLastTrick && (
+            <div className="modal-backdrop" onClick={() => setShowLastTrick(false)}>
+              <div className="modal" role="dialog" aria-modal="true" aria-labelledby="last-trick-title" onClick={(e) => e.stopPropagation()}>
+                <h3 id="last-trick-title">Last trick</h3>
+                <div className="last-trick-cards">
+                  {lastTrick.map((card) => (
+                    <figure key={cardKey(card)} className={card.playerId === trickWinnerId(lastTrick, trumpSuit) ? 'is-winner' : ''}>
+                      <PlayingCard card={card} />
+                      <figcaption>{card.playerId === socket.id ? 'You' : nameOf(card.playerId)}</figcaption>
+                    </figure>
+                  ))}
+                </div>
+                <button className="btn btn-ghost btn-small" autoFocus onClick={() => setShowLastTrick(false)}>Close</button>
+              </div>
+            </div>
+          )}
+        </main>
       )}
+
+      <div className="toast-stack" aria-live="polite">
+        {toasts.map(t => <div key={t.id} className="toast">{t.text}</div>)}
+      </div>
     </div>
   )
 }

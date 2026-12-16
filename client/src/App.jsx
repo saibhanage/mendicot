@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { io } from 'socket.io-client'
 import PlayingCard, { CardBack } from './components/PlayingCard'
+import { FeltMedallion, RailStuds } from './components/TableDecor'
+import { pointOnRail, useTableBox } from './lib/table'
 import {
   cardKey, isLegalPlay, isRedSuit, rankValue, sameCard, sortHand, suitSymbol, trickWinnerId,
 } from './lib/cards'
@@ -20,6 +22,7 @@ const getConnected = () => socket.connected
 const COLLECT_MS = 750
 const TRUMP_REVEAL_MS = 1900
 const TOAST_MS = 2800
+const TRICK_WIN_MS = 1800
 const HERO_TENS = ['Spades', 'Hearts', 'Clubs', 'Diamonds'].map(suit => ({ suit, value: '10' }))
 
 // A small, stable tilt per card so the trick looks tossed rather than placed.
@@ -50,8 +53,11 @@ function App() {
   const [collecting, setCollecting] = useState(null) // { cards, winnerId, id }
   const [trumpReveal, setTrumpReveal] = useState(null) // { suit, id }
   const [toasts, setToasts] = useState([])
+  const [trickWin, setTrickWin] = useState(null) // { winnerId, tens, id } for the seat pop-up
 
   // Refs let socket handlers compare against the previous value without re-subscribing.
+  const [tableEl, setTableEl] = useState(null)
+  const tableBox = useTableBox(tableEl)
   const tableRef = useRef([])
   const playersRef = useRef([])
   const trumpRef = useRef(null)
@@ -86,6 +92,8 @@ function App() {
         const id = Date.now()
         setCollecting({ cards: prev, winnerId: winnerRef.current, id })
         later(() => setCollecting(c => (c?.id === id ? null : c)), COLLECT_MS)
+        setTrickWin({ winnerId: winnerRef.current, tens: prev.filter(c => c.value === '10').length, id })
+        later(() => setTrickWin(w => (w?.id === id ? null : w)), TRICK_WIN_MS)
       }
       tableRef.current = cards
       setTableCards(cards)
@@ -177,6 +185,12 @@ function App() {
     const v = seatVector[id] || { x: 0, y: 1 }
     return { '--cx': v.x.toFixed(3), '--cy': v.y.toFixed(3) }
   }
+
+  // Card counts: everyone holds the same number, minus one if they've played into this trick.
+  const playedThisTrick = new Set(tableCards.map(c => c.playerId))
+  const baseCount = hand.length + (playedThisTrick.has(socket.id) ? 1 : 0)
+  const cardsLeft = (id) => Math.max(0, baseCount - (playedThisTrick.has(id) ? 1 : 0))
+  const turnVector = seatVector[currentTurnId]
 
   const nameOf = (id) => playersList.find(p => p.id === id)?.name || 'Someone'
   const currentTurnName = nameOf(currentTurnId)
@@ -277,16 +291,22 @@ function App() {
           )}
 
           <div className="table-stage">
-            <div className={`poker-table ${trickComplete ? 'trick-done' : ''} ${!inGame ? 'is-lobby' : ''}`} style={{ '--players': total }}>
-              <div className="felt-emblem" aria-hidden="true">Mendicot</div>
+            <div ref={setTableEl} className={`poker-table ${trickComplete ? 'trick-done' : ''} ${!inGame ? 'is-lobby' : ''}`} style={{ '--players': total }}>
+              <div className="felt" aria-hidden="true">
+                <FeltMedallion />
+                {inGame && turnVector && (
+                  <div className="turn-light" style={{ left: `${50 + 42 * turnVector.x}%`, top: `${50 + 42 * turnVector.y}%` }} />
+                )}
+              </div>
+              <RailStuds box={tableBox} />
 
               {/* Cards on the table fly in from the seat of whoever played them */}
               <div className="trick-area">
-                {tableCards.map((card) => (
+                {tableCards.map((card, i) => (
                   <PlayingCard
                     key={`${card.playerId}-${cardKey(card)}`}
                     card={card}
-                    className={`trick-card ${card.playerId === winnerId ? 'is-winning' : ''}`}
+                    className={`trick-card ${i === 0 ? 'is-lead' : ''} ${card.playerId === winnerId ? 'is-winning' : ''}`}
                     style={{ ...vectorStyle(card.playerId), '--rot': `${tiltFor(card)}deg` }}
                   />
                 ))}
@@ -312,17 +332,30 @@ function App() {
 
               {seatedPlayers.map((player) => {
                 const v = seatVector[player.id]
+                const spot = pointOnRail(tableBox, v.x, v.y)
+                const seatPos = spot
+                  ? { left: `calc(50% + ${spot.x.toFixed(1)}px)`, top: `calc(50% + ${spot.y.toFixed(1)}px)` }
+                  : { left: `${50 + 50 * v.x}%`, top: `${50 + 50 * v.y}%` }
                 const isTurn = player.id === currentTurnId && inGame
                 const isMe = player.id === socket.id
                 const teamClass = player.team === 'A' ? 'team-a' : player.team === 'B' ? 'team-b' : 'team-none'
+                const count = cardsLeft(player.id)
+                const wonTrick = trickWin?.winnerId === player.id
+                const tensWon = wonTrick ? trickWin.tens : 0
                 return (
                   <div key={player.id}
-                    className={`table-seat ${teamClass} ${isTurn ? 'is-turn' : ''} ${isMe ? 'is-me' : ''} ${collecting?.winnerId === player.id ? 'is-collecting-winner' : ''}`}
-                    style={{ left: `${50 + 50 * v.x}%`, top: `${50 + 50 * v.y}%` }}>
-                    {inGame && !isMe && (
-                      <div className="seat-cards" aria-hidden="true">
-                        <CardBack /><CardBack /><CardBack />
+                    className={`table-seat ${teamClass} ${isTurn ? 'is-turn' : ''} ${isMe ? 'is-me' : ''} ${v.y < -0.5 ? 'is-top' : ''} ${collecting?.winnerId === player.id ? 'is-collecting-winner' : ''}`}
+                    style={seatPos}>
+                    {inGame && !isMe && count > 0 && (
+                      <div className="seat-cards" title={`${count} cards left`}>
+                        {Array.from({ length: Math.min(3, count) }, (_, k) => <CardBack key={k} />)}
+                        <span className="seat-count">{count}</span>
                       </div>
+                    )}
+                    {wonTrick && (
+                      <span key={trickWin.id} className={`seat-float ${tensWon ? 'has-tens' : ''}`}>
+                        {tensWon ? `+${tensWon} ${tensWon === 1 ? 'ten' : 'tens'}` : 'Won the trick'}
+                      </span>
                     )}
                     <div className="seat-avatar">{initials(player.name)}</div>
                     <div className="seat-name">

@@ -28,6 +28,28 @@ const HERO_TENS = ['Spades', 'Hearts', 'Clubs', 'Diamonds'].map(suit => ({ suit,
 // A small, stable tilt per card so the trick looks tossed rather than placed.
 const tiltFor = (card) => ((rankValue(card.value) * 7 + card.suit.length * 5) % 15) - 7
 
+// Copy text, falling back to a hidden textarea where the Clipboard API is unavailable
+// (it only works on https or localhost, so e.g. testing over the local network needs this).
+const copyText = async (text) => {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* fall through to the legacy method */ }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  let ok = false
+  try { ok = document.execCommand('copy') } catch { ok = false }
+  area.remove()
+  return ok
+}
+
 const initials = (name = '') =>
   name.trim().split(/\s+/).slice(0, 2).map(w => w[0]?.toUpperCase() || '').join('') || '?'
 
@@ -144,10 +166,9 @@ function App() {
     setView('table')
   }
 
-  const copyInviteLink = () => {
-    navigator.clipboard.writeText(`Join my Mendicot game! Room Code: ${roomCode}`)
-      .then(() => showToast('Invite copied. Paste it to your friends.'))
-      .catch(() => showToast(`Room code: ${roomCode}`))
+  const copyRoomCode = async () => {
+    const ok = await copyText(roomCode)
+    showToast(ok ? `Copied ${roomCode}. Send it to your friends.` : `Couldn't copy. Your room code is ${roomCode}.`)
   }
 
   const joinTeam = (teamName) => socket.emit('joinTeam', { roomCode, team: teamName })
@@ -380,7 +401,7 @@ function App() {
               <p className="lobby-label">Room code</p>
               <div className="lobby-code-row">
                 <span className="lobby-code">{roomCode}</span>
-                <button className="btn btn-ghost btn-small" onClick={copyInviteLink}>Copy invite</button>
+                <button className="btn btn-ghost btn-small" onClick={copyRoomCode}>Copy code</button>
               </div>
 
               <div className="lobby-teams">
